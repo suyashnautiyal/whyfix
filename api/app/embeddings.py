@@ -1,23 +1,55 @@
-from openai import OpenAI
+import time
+
+from google import genai
+from google.genai import types
+from google.genai.errors import ClientError
 
 from .config import settings
 
-_client = OpenAI(api_key=settings.openai_api_key)
+_client = genai.Client(api_key=settings.gemini_api_key)
+
+# Truncate each text to ~1500 chars (~400 tokens) before embedding.
+# The title + opening of the body carries the semantic signal;
+# stack traces and boilerplate at the end don't help retrieval.
+MAX_CHARS = 1500
+
+
+def _prep(text: str) -> str:
+    return text.replace("\n", " ").strip()[:MAX_CHARS]
+
+
+def _embed_one_batch(cleaned: list[str], max_retries: int = 8) -> list[list[float]]:
+    for attempt in range(max_retries):
+        try:
+            resp = _client.models.embed_content(
+                model=settings.embedding_model,
+                contents=cleaned,
+                config=types.EmbedContentConfig(
+                    output_dimensionality=settings.embedding_dim,
+                ),
+            )
+            return [list(e.values) for e in resp.embeddings]
+        except ClientError as e:
+            code = getattr(e, "code", None)
+            if code == 429 and attempt < max_retries - 1:
+                wait = 30 * (attempt + 1)
+                print(f"    rate limited, sleeping {wait}s (attempt {attempt+1}/{max_retries})")
+                time.sleep(wait)
+            else:
+                raise
+    raise RuntimeError("unreachable")
 
 
 def embed(text: str) -> list[float]:
-    text = text.replace("\n", " ").strip()
-    resp = _client.embeddings.create(
-        model=settings.embedding_model,
-        input=text,
-    )
-    return resp.data[0].embedding
+    return _embed_one_batch([_prep(text)])[0]
 
 
-def embed_batch(texts: list[str]) -> list[list[float]]:
-    cleaned = [t.replace("\n", " ").strip() for t in texts]
-    resp = _client.embeddings.create(
-        model=settings.embedding_model,
-        input=cleaned,
-    )
-    return [item.embedding for item in resp.data]
+def embed_batch(texts: list[str], sub_batch_size: int = 5) -> list[list[float]]:
+    cleaned = [_prep(t) for t in texts]
+    results: list[list[float]] = []
+    for i in range(0, len(cleaned), sub_batch_size):
+        chunk = cleaned[i : i + sub_batch_size]
+        results.extend(_embed_one_batch(chunk))
+        if i + sub_batch_size < len(cleaned):
+            time.sleep(4)
+    return results

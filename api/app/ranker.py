@@ -1,13 +1,26 @@
 import json
+import time
 
-from openai import OpenAI
+from google import genai
+from google.genai import types
+from google.genai.errors import ClientError, ServerError
 
 from .config import settings
 from .db import connection
 from .embeddings import embed
 from .schemas import IssueMatch
 
-_client = OpenAI(api_key=settings.openai_api_key)
+_client = genai.Client(api_key=settings.gemini_api_key)
+
+_MODEL_CHAIN = [
+    settings.rerank_model,
+    "gemini-3.6-flash",
+    "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
+    "gemini-2.5-flash-lite",
+    "gemini-3.5-flash",
+    
+]
 
 RERANK_SYSTEM = """You are the matching brain of whyfix. You read a candidate's resume and a list of open-source issues retrieved by semantic similarity, then pick the top-K issues the candidate would actually want to fix.
 
@@ -17,7 +30,10 @@ Rules for picking:
 - Spread picks across different repos when quality is similar — avoid stacking one repo.
 - Reject issues that require background the resume does not show.
 
-For each pick, write a single-sentence `why` in plain English, addressing the candidate directly ("You've shipped X, and this needs X."). No fluff, no hedging. Be concrete about which resume signal matched which part of the issue.
+For each pick, write a single-sentence `why` in plain English.
+Do NOT start with "You've built..." or "You have experience in...".
+Format: "<Specific skill from resume>, which directly applies to <specific technical requirement in the issue>."
+Example: "Your experience building FastAPI backends for complex data extraction directly applies to fixing this OpenAPI codegen bug."
 
 Return STRICT JSON only, matching this shape:
 {"matches": [{"id": <candidate id>, "why": "<one sentence>"}]}
@@ -32,6 +48,48 @@ def _candidate_blob(resume: str, candidates: list[dict], k: int) -> str:
     )
 
 
+def _generate_with_fallback(payload: str):
+    last_error = None
+    for model in _MODEL_CHAIN:
+        for attempt in range(3):
+            try:
+                resp = _client.models.generate_content(
+                    model=model,
+                    contents=payload,
+                    config=types.GenerateContentConfig(
+                        system_instruction=RERANK_SYSTEM,
+                        temperature=0.2,
+                        response_mime_type="application/json",
+                    ),
+                )
+                print(f"    rerank succeeded with {model}")
+                return resp
+            except ClientError as e:
+                code = getattr(e, "code", None)
+                if code in (400, 404):
+                    print(f"    {model} unavailable (code {code}), trying next")
+                    last_error = e
+                    break
+                if code == 429 and attempt < 2:
+                    wait = 30 * (attempt + 1)
+                    print(f"    {model} rate limited, wait {wait}s")
+                    time.sleep(wait)
+                    last_error = e
+                    continue
+                raise
+            except ServerError as e:
+                if attempt < 2:
+                    wait = 2 ** attempt
+                    print(f"    {model} server error {e.code}, retry in {wait}s")
+                    time.sleep(wait)
+                    last_error = e
+                    continue
+                print(f"    {model} still failing, trying next")
+                last_error = e
+                break
+    raise RuntimeError(f"all rerank models failed. last error: {last_error}")
+
+
 def match(resume: str, k: int = 5) -> tuple[list[IssueMatch], int]:
     query_vec = embed(resume)
 
@@ -42,7 +100,7 @@ def match(resume: str, k: int = 5) -> tuple[list[IssueMatch], int]:
             from issues i
             join repos r on r.id = i.repo_id
             where i.state = 'open' and i.embedding is not null
-            order by i.embedding <=> %s
+            order by i.embedding <=> %s::vector
             limit 25
             """,
             (query_vec,),
@@ -63,17 +121,9 @@ def match(resume: str, k: int = 5) -> tuple[list[IssueMatch], int]:
     if not candidates:
         return [], 0
 
-    resp = _client.chat.completions.create(
-        model=settings.rerank_model,
-        temperature=0.2,
-        response_format={"type": "json_object"},
-        messages=[
-            {"role": "system", "content": RERANK_SYSTEM},
-            {"role": "user", "content": _candidate_blob(resume, candidates, k)},
-        ],
-    )
+    resp = _generate_with_fallback(_candidate_blob(resume, candidates, k))
 
-    picks = json.loads(resp.choices[0].message.content).get("matches", [])
+    picks = json.loads(resp.text).get("matches", [])
     by_id = {c["id"]: c for c in candidates}
     matches: list[IssueMatch] = []
     for p in picks[:k]:

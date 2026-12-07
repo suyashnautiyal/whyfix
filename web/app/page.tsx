@@ -34,8 +34,8 @@ export default function Home() {
   return (
     <main className="mx-auto flex w-full max-w-3xl flex-1 flex-col gap-10 px-6 py-16">
       <header className="flex flex-col gap-3">
-        <h1 className="text-4xl font-semibold tracking-tight">whyfix</h1>
-        <p className="text-zinc-600 dark:text-zinc-400">
+        <h1 className="text-4xl font-bold tracking-tight text-slate-900 dark:text-white">whyfix</h1>
+        <p className="text-lg text-slate-600 dark:text-slate-400">
           Paste your resume. Get five open-source issues you&apos;d actually want to
           fix — each with one line on why it fits you.
         </p>
@@ -46,16 +46,16 @@ export default function Home() {
           value={resume}
           onChange={(e) => setResume(e.target.value)}
           placeholder="Paste your resume here — the fuller, the better the matches."
-          className="min-h-56 rounded-xl border border-zinc-200 bg-white p-4 font-mono text-sm leading-6 outline-none transition focus:border-zinc-400 dark:border-zinc-800 dark:bg-zinc-900 dark:focus:border-zinc-600"
+          className="min-h-56 rounded-xl border border-slate-200 bg-slate-50 p-5 font-sans text-sm leading-relaxed text-slate-800 outline-none transition focus:border-indigo-400 focus:ring-2 focus:ring-indigo-100 dark:border-zinc-800 dark:bg-zinc-900 dark:text-slate-200 dark:focus:border-indigo-600 dark:focus:ring-indigo-900/30"
         />
         <div className="flex items-center justify-between text-sm">
-          <span className="text-zinc-500">
-            {resume.trim().length} / {MIN_CHARS} chars
+          <span className="text-slate-500">
+            {resume.trim().length} chars {resume.trim().length > 0 && resume.trim().length < MIN_CHARS && `(need at least ${MIN_CHARS})`}
           </span>
           <button
             type="submit"
             disabled={!canSubmit}
-            className="rounded-lg bg-zinc-900 px-4 py-2 font-medium text-white transition disabled:cursor-not-allowed disabled:opacity-40 dark:bg-zinc-100 dark:text-zinc-900"
+            className="rounded-lg bg-indigo-600 px-6 py-2.5 font-medium text-white shadow-sm transition hover:bg-indigo-700 disabled:cursor-not-allowed disabled:opacity-40 dark:bg-indigo-500 dark:hover:bg-indigo-600"
           >
             {loading ? "Matching…" : "Find issues"}
           </button>
@@ -63,46 +63,49 @@ export default function Home() {
       </form>
 
       {error && (
-        <div className="rounded-lg border border-red-200 bg-red-50 p-3 text-sm text-red-700 dark:border-red-900 dark:bg-red-950 dark:text-red-200">
+        <div className="rounded-lg border border-red-200 bg-red-50 p-4 text-sm font-medium text-red-700 dark:border-red-900 dark:bg-red-950 dark:text-red-200">
           {error}
         </div>
       )}
 
       {matches && (
-        <section className="flex flex-col gap-4">
-          <div className="text-xs uppercase tracking-wide text-zinc-500">
+        <section className="flex flex-col gap-5">
+          <div className="text-xs font-semibold uppercase tracking-wider text-slate-500">
             {matches.length} picks · {considered} candidates reranked
           </div>
-          <ul className="flex flex-col gap-3">
+          <ul className="flex flex-col gap-4">
             {matches.map((m) => (
               <li
                 key={m.url}
-                className="rounded-xl border border-zinc-200 bg-white p-4 dark:border-zinc-800 dark:bg-zinc-900"
+                className="group rounded-xl border border-slate-200 bg-white p-6 shadow-sm transition hover:shadow-md dark:border-zinc-800 dark:bg-zinc-900 dark:hover:border-zinc-700"
               >
-                <div className="flex items-center justify-between gap-2 text-xs text-zinc-500">
-                  <span className="font-mono">{m.repo}</span>
-                  <div className="flex gap-1 overflow-hidden">
+                <div className="flex items-center justify-between gap-4 mb-2">
+                  <span className="font-mono text-xs font-semibold text-slate-500">{m.repo}</span>
+                  <div className="flex flex-wrap gap-1.5 overflow-hidden">
                     {m.labels.slice(0, 3).map((l) => (
                       <span
                         key={l}
-                        className="rounded-full bg-zinc-100 px-2 py-0.5 dark:bg-zinc-800"
+                        className="rounded-full bg-indigo-50 px-2.5 py-0.5 text-xs font-medium text-indigo-700 dark:bg-indigo-950/50 dark:text-indigo-300"
                       >
                         {l}
                       </span>
                     ))}
                   </div>
                 </div>
+                
                 <a
                   href={m.url}
                   target="_blank"
                   rel="noreferrer"
-                  className="mt-1 block text-base font-medium hover:underline"
+                  className="block text-lg font-semibold text-slate-900 hover:text-indigo-600 hover:underline dark:text-slate-100 dark:hover:text-indigo-400"
                 >
                   {m.title}
                 </a>
-                <p className="mt-2 text-sm text-zinc-600 dark:text-zinc-400">
+                
+                {/* THE HERO: Why this matches */}
+                <div className="mt-4 rounded-r-lg border-l-4 border-indigo-500 bg-indigo-50/50 p-4 text-sm font-medium text-slate-800 dark:border-indigo-400 dark:bg-indigo-950/20 dark:text-slate-200">
                   {m.why}
-                </p>
+                </div>
               </li>
             ))}
           </ul>
@@ -110,7 +113,7 @@ export default function Home() {
       )}
 
       {!matches && !loading && !error && (
-        <p className="text-sm text-zinc-500">
+        <p className="text-center text-sm text-slate-500 py-10">
           Nothing matched yet. Paste a resume and hit <em>Find issues</em>.
         </p>
       )}

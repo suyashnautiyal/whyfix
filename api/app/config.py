@@ -1,17 +1,23 @@
+from pathlib import Path
+
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class Settings(BaseSettings):
-    model_config = SettingsConfigDict(env_file=".env", extra="ignore")
+    model_config = SettingsConfigDict(
+        env_file=Path(__file__).resolve().parent.parent / ".env",
+        extra="ignore",
+    )
 
     database_url: str
-    openai_api_key: str
     github_token: str
+    gemini_api_key: str
+    openai_api_key: str = ""
     cors_origin: str = "http://localhost:3000"
 
-    embedding_model: str = "text-embedding-3-small"
+    embedding_model: str = "gemini-embedding-001"
     embedding_dim: int = 1536
-    rerank_model: str = "gpt-4o-mini"
+    rerank_model: str = "gemini-3.5-flash-lite"
 
 
 settings = Settings()
