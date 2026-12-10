@@ -91,7 +91,8 @@ def _try_rerank(payload: str):
             else:
                 print(f"    {model} client error {code}")
         except ServerError as e:
-            print(f"    {model} server error {e.code}, trying next")
+            _cooldown[model] = time.time() + 30
+            print(f"    {model} server error {e.code}, skipping for 30s")
     return None
 
 
@@ -144,12 +145,17 @@ def match(resume: str, k: int = 5) -> tuple[list[IssueMatch], int]:
     query_vec = embed(resume)
 
     with connection() as conn:
+        # HNSW finds ~ef_search nearest rows *before* the WHERE filter runs;
+        # the default (40) can leave only a handful of open issues.
+        conn.execute("SET hnsw.ef_search = 200")
         rows = conn.execute(
             """
             select i.id, r.owner, r.name, i.title, i.url, i.labels, i.body
             from issues i
             join repos r on r.id = i.repo_id
-            where i.state = 'open' and i.embedding is not null
+            where i.state = 'open'
+              and i.embedding is not null
+              and i.title not ilike '%%dependency dashboard%%'
             order by i.embedding <=> %s::vector
             limit %s
             """,
