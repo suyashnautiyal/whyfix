@@ -18,7 +18,7 @@ def _prep(text: str) -> str:
     return text.replace("\n", " ").strip()[:MAX_CHARS]
 
 
-def _embed_one_batch(cleaned: list[str], max_retries: int = 8) -> list[list[float]]:
+def _embed_one_batch(cleaned: list[str], max_retries: int = 8, base_wait: int = 30) -> list[list[float]]:
     for attempt in range(max_retries):
         try:
             resp = _client.models.embed_content(
@@ -32,7 +32,7 @@ def _embed_one_batch(cleaned: list[str], max_retries: int = 8) -> list[list[floa
         except ClientError as e:
             code = getattr(e, "code", None)
             if code == 429 and attempt < max_retries - 1:
-                wait = 30 * (attempt + 1)
+                wait = base_wait * (attempt + 1)
                 print(f"    rate limited, sleeping {wait}s (attempt {attempt+1}/{max_retries})")
                 time.sleep(wait)
             else:
@@ -41,7 +41,10 @@ def _embed_one_batch(cleaned: list[str], max_retries: int = 8) -> list[list[floa
 
 
 def embed(text: str) -> list[float]:
-    return _embed_one_batch([_prep(text)])[0]
+    # Called on every user request: fail fast (max ~3s of waiting) instead of
+    # the ingestion-style 8 retries with 30-210s sleeps, which outlast any
+    # HTTP timeout. Ingestion still uses embed_batch with the long backoff.
+    return _embed_one_batch([_prep(text)], max_retries=2, base_wait=3)[0]
 
 
 def embed_batch(texts: list[str], sub_batch_size: int = 5) -> list[list[float]]:

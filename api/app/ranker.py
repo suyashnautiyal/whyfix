@@ -1,5 +1,8 @@
+import hashlib
 import json
+import re
 import time
+from collections import OrderedDict
 
 from google import genai
 from google.genai import types
@@ -19,78 +22,125 @@ _MODEL_CHAIN = [
     "gemini-3.1-flash-lite",
     "gemini-2.5-flash-lite",
     "gemini-3.5-flash",
-    
 ]
 
-RERANK_SYSTEM = """You are the matching brain of whyfix. You read a candidate's resume and a list of open-source issues retrieved by semantic similarity, then pick the top-K issues the candidate would actually want to fix.
+# --- Tuning knobs -----------------------------------------------------------
+RETRIEVE_N = 25        # vector search still looks at 25 issues (free)
+RERANK_N = 12          # but only the best 12 are sent to the LLM
+RESUME_CHARS = 1500    # was 4000; first 1500 chars hold most skills
+BODY_CHARS = 200       # was 600 per issue
+CACHE_SIZE = 200
 
-Rules for picking:
-- Prefer issues where the candidate's demonstrated skills closely fit the fix scope.
-- Prefer issues that are well-defined (clear reproduction or ask), not vague.
-- Spread picks across different repos when quality is similar — avoid stacking one repo.
-- Reject issues that require background the resume does not show.
+RERANK_SYSTEM = """You match a resume to open-source issues. Pick the top-K issues the candidate could realistically fix.
+Prefer: close skill fit, well-defined issues, different repos. Skip issues needing skills the resume does not show.
+For each pick write one sentence: "<specific skill from resume>, which directly applies to <specific requirement in the issue>."
+Return JSON only: {"matches":[{"id":<id>,"why":"<sentence>"}]}. Return exactly K picks, ranked best first (fewer only if there are fewer than K candidates). Never invent ids."""
 
-For each pick, write a single-sentence `why` in plain English.
-Do NOT start with "You've built..." or "You have experience in...".
-Format: "<Specific skill from resume>, which directly applies to <specific technical requirement in the issue>."
-Example: "Your experience building FastAPI backends for complex data extraction directly applies to fixing this OpenAPI codegen bug."
-
-Return STRICT JSON only, matching this shape:
-{"matches": [{"id": <candidate id>, "why": "<one sentence>"}]}
-
-Pick at most K items. If fewer than K are strong matches, return fewer. Never invent issue ids."""
-
-
-def _candidate_blob(resume: str, candidates: list[dict], k: int) -> str:
-    return json.dumps(
-        {"resume": resume[:4000], "k": k, "candidates": candidates},
-        ensure_ascii=False,
-    )
+# model name -> unix time until which we skip it (set after a 429)
+_cooldown: dict[str, float] = {}
+# resume hash -> (matches, considered)
+_cache: "OrderedDict[str, tuple[list[IssueMatch], int]]" = OrderedDict()
 
 
-def _generate_with_fallback(payload: str):
-    last_error = None
+def _payload(resume: str, candidates: list[dict], k: int) -> str:
+    slim = [
+        {"id": c["id"], "repo": c["repo"], "title": c["title"],
+         "labels": c["labels"], "body": c["body"][:BODY_CHARS]}
+        for c in candidates[:RERANK_N]
+    ]
+    # separators=(",", ":") drops the spaces json.dumps adds by default
+    return json.dumps({"resume": resume[:RESUME_CHARS], "k": k, "candidates": slim},
+                      ensure_ascii=False, separators=(",", ":"))
+
+
+def _set_cooldown(model: str, err: Exception) -> None:
+    # A per-day quota won't reset in 30 seconds, so park the model much longer.
+    msg = str(err)
+    seconds = 6 * 3600 if "PerDay" in msg or "per_day" in msg.lower() else 60
+    _cooldown[model] = time.time() + seconds
+    print(f"    {model} rate limited -> cooling down {seconds}s")
+
+
+def _try_rerank(payload: str):
+    """Return the LLM response, or None if every model is unavailable.
+    Never sleeps on a 429: it moves straight to the next model."""
     for model in _MODEL_CHAIN:
-        for attempt in range(3):
-            try:
-                resp = _client.models.generate_content(
-                    model=model,
-                    contents=payload,
-                    config=types.GenerateContentConfig(
-                        system_instruction=RERANK_SYSTEM,
-                        temperature=0.2,
-                        response_mime_type="application/json",
-                    ),
-                )
-                print(f"    rerank succeeded with {model}")
-                return resp
-            except ClientError as e:
-                code = getattr(e, "code", None)
-                if code in (400, 404):
-                    print(f"    {model} unavailable (code {code}), trying next")
-                    last_error = e
-                    break
-                if code == 429 and attempt < 2:
-                    wait = 30 * (attempt + 1)
-                    print(f"    {model} rate limited, wait {wait}s")
-                    time.sleep(wait)
-                    last_error = e
-                    continue
-                raise
-            except ServerError as e:
-                if attempt < 2:
-                    wait = 2 ** attempt
-                    print(f"    {model} server error {e.code}, retry in {wait}s")
-                    time.sleep(wait)
-                    last_error = e
-                    continue
-                print(f"    {model} still failing, trying next")
-                last_error = e
-                break
-    raise RuntimeError(f"all rerank models failed. last error: {last_error}")
+        if _cooldown.get(model, 0) > time.time():
+            continue
+        try:
+            resp = _client.models.generate_content(
+                model=model,
+                contents=payload,
+                config=types.GenerateContentConfig(
+                    system_instruction=RERANK_SYSTEM,
+                    temperature=0.2,
+                    response_mime_type="application/json",
+                ),
+            )
+            usage = getattr(resp, "usage_metadata", None)
+            if usage:
+                print(f"    rerank ok with {model}: in={usage.prompt_token_count} "
+                      f"out={usage.candidates_token_count}")
+            return resp
+        except ClientError as e:
+            code = getattr(e, "code", None)
+            if code == 429:
+                _set_cooldown(model, e)
+            elif code in (400, 404):
+                _cooldown[model] = time.time() + 24 * 3600  # retired model
+            else:
+                print(f"    {model} client error {code}")
+        except ServerError as e:
+            print(f"    {model} server error {e.code}, trying next")
+    return None
+
+
+_WORD = re.compile(r"[a-zA-Z][a-zA-Z0-9.+#-]{1,}")
+_SKILLS = {
+    "python", "fastapi", "django", "flask", "sql", "postgresql", "postgres", "pgvector",
+    "sqlalchemy", "pydantic", "javascript", "typescript", "react", "next.js", "nextjs",
+    "node.js", "nodejs", "express", "mongodb", "docker", "redis", "api", "rest",
+    "embeddings", "llm", "rag", "nlp", "langchain", "langgraph", "tailwind", "css",
+    "testing", "pytest", "async", "graphql", "kubernetes", "aws", "go", "rust", "java",
+}
+
+
+def _template_why(resume_words: set[str], c: dict) -> str:
+    issue_words = {w.lower() for w in _WORD.findall(
+        f"{c['title']} {' '.join(c['labels'])} {c['body'][:800]}")}
+    shared = sorted((resume_words & issue_words) & _SKILLS)
+    if shared:
+        return f"Your experience with {', '.join(shared[:2])} lines up with what this issue needs."
+    return "Closely matches the skills and projects in your resume."
+
+
+def _fallback(resume: str, candidates: list[dict], k: int) -> list[IssueMatch]:
+    """No LLM available: return the top vector matches, one per repo where possible."""
+    resume_words = {w.lower() for w in _WORD.findall(resume)}
+    picked, seen_repos = [], set()
+    for c in candidates:
+        if c["repo"] in seen_repos:
+            continue
+        picked.append(c)
+        seen_repos.add(c["repo"])
+        if len(picked) == k:
+            break
+    for c in candidates:  # top up if there weren't enough distinct repos
+        if len(picked) == k:
+            break
+        if c not in picked:
+            picked.append(c)
+    return [IssueMatch(repo=c["repo"], title=c["title"], url=c["url"],
+                       labels=c["labels"], why=_template_why(resume_words, c))
+            for c in picked]
 
 
 def match(resume: str, k: int = 5) -> tuple[list[IssueMatch], int]:
+    key = hashlib.sha256(f"{k}:{resume.strip()}".encode()).hexdigest()
+    if key in _cache:
+        _cache.move_to_end(key)
+        return _cache[key]
+
     query_vec = embed(resume)
 
     with connection() as conn:
@@ -101,43 +151,43 @@ def match(resume: str, k: int = 5) -> tuple[list[IssueMatch], int]:
             join repos r on r.id = i.repo_id
             where i.state = 'open' and i.embedding is not null
             order by i.embedding <=> %s::vector
-            limit 25
+            limit %s
             """,
-            (query_vec,),
+            (query_vec, RETRIEVE_N),
         ).fetchall()
 
     candidates = [
-        {
-            "id": row[0],
-            "repo": f"{row[1]}/{row[2]}",
-            "title": row[3],
-            "url": row[4],
-            "labels": row[5],
-            "body_excerpt": (row[6] or "")[:600],
-        }
-        for row in rows
+        {"id": r[0], "repo": f"{r[1]}/{r[2]}", "title": r[3], "url": r[4],
+         "labels": r[5] or [], "body": r[6] or ""}
+        for r in rows
     ]
-
     if not candidates:
         return [], 0
 
-    resp = _generate_with_fallback(_candidate_blob(resume, candidates, k))
-
-    picks = json.loads(resp.text).get("matches", [])
-    by_id = {c["id"]: c for c in candidates}
     matches: list[IssueMatch] = []
-    for p in picks[:k]:
-        c = by_id.get(p.get("id"))
-        if not c:
-            continue
-        matches.append(
-            IssueMatch(
-                repo=c["repo"],
-                title=c["title"],
-                url=c["url"],
-                labels=c["labels"],
-                why=p.get("why", "").strip(),
-            )
-        )
+    resp = _try_rerank(_payload(resume, candidates, k))
+    if resp is not None:
+        try:
+            picks = json.loads(resp.text).get("matches", [])
+        except (json.JSONDecodeError, AttributeError):
+            picks = []
+        by_id = {c["id"]: c for c in candidates}
+        for p in picks[:k]:
+            c = by_id.get(p.get("id"))
+            if c:
+                matches.append(IssueMatch(repo=c["repo"], title=c["title"], url=c["url"],
+                                          labels=c["labels"], why=p.get("why", "").strip()))
+
+    if not matches:
+        matches = _fallback(resume, candidates, k)
+    else:
+        if len(matches) < k:
+            # LLM returned too few picks: top up with the best remaining vector matches
+            used = {m.url for m in matches}
+            rest = [c for c in candidates if c["url"] not in used]
+            matches += _fallback(resume, rest, k - len(matches))
+        _cache[key] = (matches, len(candidates))  # only cache real LLM results
+        if len(_cache) > CACHE_SIZE:
+            _cache.popitem(last=False)
 
     return matches, len(candidates)
