@@ -145,9 +145,8 @@ def match(resume: str, k: int = 5) -> tuple[list[IssueMatch], int]:
     query_vec = embed(resume)
 
     with connection() as conn:
-        # HNSW finds ~ef_search nearest rows *before* the WHERE filter runs;
-        # the default (40) can leave only a handful of open issues.
-        conn.execute("SET hnsw.ef_search = 200")
+        # Only ~300 issues: an exact scan is instant and always returns RETRIEVE_N rows.
+        conn.execute("SET enable_indexscan = off")
         rows = conn.execute(
             """
             select i.id, r.owner, r.name, i.title, i.url, i.labels, i.body
